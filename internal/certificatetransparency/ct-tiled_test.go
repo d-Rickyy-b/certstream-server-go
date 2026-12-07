@@ -2,13 +2,23 @@ package certificatetransparency
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	stdx509 "crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/d-Rickyy-b/certstream-server-go/internal/models"
 
 	ct "github.com/google/certificate-transparency-go"
 	"golang.org/x/crypto/cryptobyte"
@@ -329,5 +339,106 @@ func TestStaticCTClient_DeferPartialTiles(t *testing.T) {
 
 	if got := log.tileRequests(); got != tileRequests {
 		t.Errorf("idle polls fetched %d tiles, want 0", got-tileRequests)
+	}
+}
+
+// emptySHA1 is the SHA-1 fingerprint of zero bytes, which was emitted for tiled precerts before (#139).
+const emptySHA1 = "DA:39:A3:EE:5E:6B:4B:0D:32:55:BF:EF:95:60:18:90:AF:D8:07:09"
+
+// createTestCert creates a self-signed certificate and returns its DER encoding and its TBSCertificate.
+func createTestCert(t *testing.T) (der, tbs []byte) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating key: %v", err)
+	}
+
+	template := &stdx509.Certificate{
+		SerialNumber: big.NewInt(139),
+		Subject:      pkix.Name{CommonName: "example.com"},
+		DNSNames:     []string{"example.com", "www.example.com"},
+		NotBefore:    time.Unix(1_700_000_000, 0),
+		NotAfter:     time.Unix(1_800_000_000, 0),
+	}
+
+	der, err = stdx509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("creating certificate: %v", err)
+	}
+
+	cert, err := stdx509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parsing certificate: %v", err)
+	}
+
+	return der, cert.RawTBSCertificate
+}
+
+func TestTiledEntryFingerprintAndDER(t *testing.T) {
+	der, tbs := createTestCert(t)
+
+	tests := []struct {
+		name      string
+		entryType uint16
+		tile      func(b *cryptobyte.Builder)
+	}{
+		{
+			name:      "x509_entry",
+			entryType: 0,
+			tile: func(b *cryptobyte.Builder) {
+				b.AddUint24LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes(der) })
+				b.AddUint16LengthPrefixed(func(*cryptobyte.Builder) {}) // extensions
+				b.AddUint16LengthPrefixed(func(*cryptobyte.Builder) {}) // chain fingerprints
+			},
+		},
+		{
+			name:      "precert_entry",
+			entryType: 1,
+			tile: func(b *cryptobyte.Builder) {
+				b.AddBytes(make([]byte, 32))                                               // issuer key hash
+				b.AddUint24LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes(tbs) }) // defanged TBSCertificate
+				b.AddUint16LengthPrefixed(func(*cryptobyte.Builder) {})                    // extensions
+				b.AddUint24LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes(der) }) // pre_certificate
+				b.AddUint16LengthPrefixed(func(*cryptobyte.Builder) {})                    // chain fingerprints
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var b cryptobyte.Builder
+			b.AddUint64(1_700_000_000_000)
+			b.AddUint16(tt.entryType)
+			tt.tile(&b)
+
+			leaves, err := ParseTileData(b.BytesOrPanic())
+			if err != nil {
+				t.Fatalf("ParseTileData: %v", err)
+			}
+			if len(leaves) != 1 {
+				t.Fatalf("expected 1 leaf, got %d", len(leaves))
+			}
+
+			rawEntry := ConvertTileLeafToRawLogEntry(leaves[0], 42)
+			data, err := parseData(rawEntry, "Test Operator", "Test Log", "https://ct.example.com", models.SourceIsTiled)
+			if err != nil {
+				t.Fatalf("parseData: %v", err)
+			}
+
+			wantSHA1 := calculateSHA1(der)
+			if data.LeafCert.Fingerprint == emptySHA1 {
+				t.Fatalf("fingerprint is the SHA-1 of empty input")
+			}
+			if data.LeafCert.Fingerprint != wantSHA1 || data.LeafCert.SHA1 != wantSHA1 {
+				t.Errorf("fingerprint/sha1 = %s/%s, want %s", data.LeafCert.Fingerprint, data.LeafCert.SHA1, wantSHA1)
+			}
+			if wantSHA256 := calculateSHA256(der); data.LeafCert.SHA256 != wantSHA256 {
+				t.Errorf("sha256 = %s, want %s", data.LeafCert.SHA256, wantSHA256)
+			}
+			if wantDER := base64.StdEncoding.EncodeToString(der); data.LeafCert.AsDER != wantDER {
+				t.Errorf("as_der does not match the submitted certificate (got %d chars)", len(data.LeafCert.AsDER))
+			}
+		})
 	}
 }

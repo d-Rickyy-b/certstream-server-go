@@ -29,12 +29,13 @@ type TiledCheckpoint struct {
 
 // TileLeaf represents a single entry in a tile.
 type TileLeaf struct {
-	Timestamp     uint64
-	EntryType     uint16
-	X509Entry     []byte // For X.509 certificates
-	PrecertEntry  []byte // For precertificates
-	Chain         [][]byte
-	IssuerKeyHash [32]byte
+	Timestamp      uint64
+	EntryType      uint16
+	X509Entry      []byte // For X.509 certificates
+	PrecertEntry   []byte // For precertificates: the defanged TBSCertificate, as included in the Merkle tree leaf
+	PreCertificate []byte // For precertificates: the full DER-encoded precertificate as submitted to the log
+	Chain          [][]byte
+	IssuerKeyHash  [32]byte
 }
 
 var (
@@ -167,6 +168,7 @@ func ParseTileData(data []byte) ([]TileLeaf, error) {
 			}
 
 			leaf.PrecertEntry = append([]byte(nil), defangedCrt...)
+			leaf.PreCertificate = append([]byte(nil), entry...)
 			leaf.IssuerKeyHash = issuerKeyHash
 
 			for !fingerprints.Empty() {
@@ -206,13 +208,12 @@ func ConvertTileLeafToRawLogEntry(leaf TileLeaf, index uint64) *ct.RawLogEntry {
 	switch leaf.EntryType {
 	case 0: // x509_entry
 		// Use the DER certificate from X509Entry
-		certData := leaf.X509Entry
 		rawEntry.Leaf.TimestampedEntry = &ct.TimestampedEntry{
 			Timestamp: leaf.Timestamp,
 			EntryType: ct.X509LogEntryType,
-			X509Entry: &ct.ASN1Cert{Data: certData},
+			X509Entry: &ct.ASN1Cert{Data: leaf.X509Entry},
 		}
-		rawEntry.Cert = ct.ASN1Cert{Data: certData}
+		rawEntry.Cert = ct.ASN1Cert{Data: leaf.X509Entry}
 
 	case 1: // precert_entry
 		// Build a minimal PreCert. TBSCertificate is the defanged TBS; IssuerKeyHash from tile.
@@ -224,6 +225,9 @@ func ConvertTileLeafToRawLogEntry(leaf TileLeaf, index uint64) *ct.RawLogEntry {
 				TBSCertificate: leaf.PrecertEntry,
 			},
 		}
+		// The submitted precertificate is used for calculating the fingerprint and as_der, analogous to
+		// RFC 6962 logs, where it is taken from the extra_data of the entry.
+		rawEntry.Cert = ct.ASN1Cert{Data: leaf.PreCertificate}
 
 	default:
 		// Unknown type; leave as zero-value
