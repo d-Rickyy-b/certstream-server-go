@@ -13,7 +13,7 @@ import (
 var (
 	// AppConfig holds the parsed configuration.
 	AppConfig Config
-	Version   = "1.10.1"
+	Version   = "1.10.2"
 
 	ErrInvalidConfig = errors.New("invalid configuration")
 	URLPathRegex     = regexp.MustCompile(`^(/[a-zA-Z0-9\-._]+)+$`)
