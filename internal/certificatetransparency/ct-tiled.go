@@ -419,7 +419,7 @@ func (s *StaticCTClient) fetchTile(ctx context.Context, kind tileKind, tileIndex
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: unexpected status code %d", ErrRequestFailed, resp.StatusCode)
+		return nil, newStatusError(resp) // keeps Retry-After; still errors.Is ErrRequestFailed
 	}
 
 	data, err := io.ReadAll(resp.Body)
@@ -448,7 +448,7 @@ func (s *StaticCTClient) FetchCheckpoint(ctx context.Context) (*TiledCheckpoint,
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: unexpected status code %d", ErrRequestFailed, resp.StatusCode)
+		return nil, newStatusError(resp) // keeps Retry-After; still errors.Is ErrRequestFailed
 	}
 
 	lines := make([]string, 0, 3)

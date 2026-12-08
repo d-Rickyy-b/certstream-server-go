@@ -181,35 +181,33 @@ func (m *LogMetrics) LoadCTIndex(ctIndexFilePath string) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
-	bytes, readErr := os.ReadFile(ctIndexFilePath)
-	if readErr != nil {
-		// Create the file if it doesn't exist
-		if os.IsNotExist(readErr) {
-			err := m.createCTIndexFile(ctIndexFilePath)
-			if err != nil {
-				log.Printf("Error creating CT index file: '%s'\n", ctIndexFilePath)
-				log.Panicln(err)
-			}
-
-			bytes = []byte("{}")
-		} else {
-			// If the file exists, but we can't read it, log the error and panic
-			log.Panicln(readErr)
-		}
-	}
-
+	// a missing, unreadable, empty or damaged index file means "no saved index" (every log
+	// starts at its head), never a panic: with restart: unless-stopped a panic is a crash loop and no stream.
 	m.index = make(CTCertIndex)
 
-	if len(bytes) == 0 || string(bytes) == "" {
-		log.Panicln("CT index file is empty!")
+	bytes, readErr := os.ReadFile(ctIndexFilePath)
+	if readErr != nil {
+		if os.IsNotExist(readErr) {
+			if err := m.createCTIndexFile(ctIndexFilePath); err != nil {
+				log.Printf("CT index file '%s' could not be created (%s); starting without saved indexes\n", ctIndexFilePath, err)
+			}
+		} else {
+			log.Printf("CT index file '%s' unreadable (%s); starting without saved indexes\n", ctIndexFilePath, readErr)
+		}
+
 		return
 	}
 
-	jerr := json.Unmarshal(bytes, &m.index)
-	if jerr != nil {
-		log.Printf("Error unmarshalling CT index file: '%s'\n", ctIndexFilePath)
-		log.Panicln(jerr)
+	loaded := make(CTCertIndex)
+	if jerr := json.Unmarshal(bytes, &loaded); jerr != nil || len(bytes) == 0 || loaded == nil { // "null" leaves a nil map
+		bad := ctIndexFilePath + ".bad"
+		_ = os.Rename(ctIndexFilePath, bad)
+		log.Printf("CT index file '%s' empty or damaged (%v); kept as '%s'; starting without saved indexes\n", ctIndexFilePath, jerr, bad)
+
+		return
 	}
+
+	m.index = loaded
 
 	log.Println("Successfully loaded saved CT indexes")
 }
@@ -219,8 +217,8 @@ func (m *LogMetrics) createCTIndexFile(ctIndexFilePath string) error {
 
 	file, createErr := os.Create(ctIndexFilePath)
 	if createErr != nil {
-		log.Printf("Error creating CT index file: '%s'\n", ctIndexFilePath)
-		log.Panicln(createErr)
+		// an error to the caller, not a panic (an unwritable volume must not stop the stream)
+		return fmt.Errorf("creating CT index file '%s': %w", ctIndexFilePath, createErr)
 	}
 	defer file.Close()
 
@@ -235,8 +233,7 @@ func (m *LogMetrics) createCTIndexFile(ctIndexFilePath string) error {
 
 	_, writeErr := file.Write(bytes)
 	if writeErr != nil {
-		log.Printf("Error writing to CT index file: '%s'\n", ctIndexFilePath)
-		log.Panicln(writeErr)
+		return fmt.Errorf("writing CT index file '%s': %w", ctIndexFilePath, writeErr) // no panic
 	}
 
 	return nil
