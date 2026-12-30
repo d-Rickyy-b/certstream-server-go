@@ -372,6 +372,12 @@ func (w *worker) startDownloadingCerts(ctx context.Context) {
 	defer func() { w.running = false }()
 	w.mu.Unlock()
 
+	// Wait for a client, then a random spread, before the first request.
+	if waitErr := firstStartWait(ctx, w.ctURL); waitErr != nil {
+		log.Printf("Worker for '%s' canceled before its first request\n", w.ctURL)
+		return
+	}
+
 	for {
 		// reload the CT index from metrics before restarting the worker
 		lastCTIndex := metrics.Metrics.GetCTIndex(normalizeCtlogURL(w.ctURL))
@@ -412,8 +418,13 @@ func (w *worker) startDownloadingCerts(ctx context.Context) {
 
 			return
 		default:
-			log.Printf("Worker for '%s' sleeping for 5 seconds due to error\n", w.ctURL)
-			time.Sleep(5 * time.Second)
+			pause := restartPause(workerErr)
+			log.Printf("Worker for '%s' sleeping for %s due to error\n", w.ctURL, pause)
+
+			if sleepErr := sleepFn(ctx, pause); sleepErr != nil {
+				log.Printf("Context was cancelled; Stopping worker for '%s'\n", w.ctURL)
+				return
+			}
 			log.Printf("Restarting worker for '%s'\n", w.ctURL)
 
 			continue
@@ -436,18 +447,21 @@ func (w *worker) runStandardWorker(ctx context.Context) error {
 		return ErrCreatingClient
 	}
 
-	// If recovery is enabled, we start at the saved index. Otherwise, we start at the latest STH.
-	recoveryEnabled := config.AppConfig.General.Recovery.Enabled
-	if !recoveryEnabled {
-		sth, getSTHerr := jsonClient.GetSTH(ctx)
-		if getSTHerr != nil {
-			// TODO this can happen due to a 429 error. We should retry the request
-			log.Printf("Could not get STH for '%s': %s\n", w.ctURL, getSTHerr)
-			return ErrFetchingSTHFailed
+	// One rule for every start (startIndex); the head is retried with backoff.
+	start, startErr := resolveStart(ctx, w.ctURL, w.ctIndex, func(ctx context.Context) (uint64, error) {
+		sth, err := jsonClient.GetSTH(ctx)
+		if err != nil {
+			return 0, err
 		}
-		// Start at the latest STH to skip all the past certificates
-		w.ctIndex = sth.TreeSize
+
+		return sth.TreeSize, nil
+	})
+	if startErr != nil {
+		log.Printf("Could not get STH for '%s': %s\n", w.ctURL, startErr)
+		return fmt.Errorf("%w: %w", ErrFetchingSTHFailed, startErr)
 	}
+
+	w.ctIndex = start
 
 	// Handle gosec G115 warning
 	if w.ctIndex > math.MaxInt64 {
@@ -484,17 +498,21 @@ func (w *worker) runTiledWorker(ctx context.Context) error {
 
 	staticCTClient := NewStaticCTClient(w.ctURL, httpClient, UserAgent, w.ctIndex)
 
-	// If recovery is enabled and the CT index is set, we start at the saved index. Otherwise, we start at the latest checkpoint.
-	recoveryEnabled := config.AppConfig.General.Recovery.Enabled
-	if !recoveryEnabled {
+	// One rule for every start (startIndex); the checkpoint is retried with backoff.
+	start, startErr := resolveStart(ctx, w.ctURL, w.ctIndex, func(ctx context.Context) (uint64, error) {
 		checkpoint, err := staticCTClient.FetchCheckpoint(ctx)
 		if err != nil {
-			log.Printf("Could not get checkpoint for '%s': %s\n", w.ctURL, err)
-			return ErrFetchingSTHFailed
+			return 0, err
 		}
-		// Start at the latest checkpoint to skip all the past certificates
-		staticCTClient.ctIndex = checkpoint.Size
+
+		return checkpoint.Size, nil
+	})
+	if startErr != nil {
+		log.Printf("Could not get checkpoint for '%s': %s\n", w.ctURL, startErr)
+		return fmt.Errorf("%w: %w", ErrFetchingSTHFailed, startErr)
 	}
+
+	staticCTClient.ctIndex = start
 
 	err := staticCTClient.Monitor(ctx, w.handleTileEntry)
 	if err != nil {

@@ -76,13 +76,16 @@ func TestCreateCTIndexFile_ReturnsErrorForInvalidPath(t *testing.T) {
 	// Use a path inside a non-existent directory to trigger os.Create failure.
 	path := filepath.Join(t.TempDir(), "nonexistent", "ct_index.json")
 
+	// an error, not a panic (a panic at start is a crash loop under restart: unless-stopped).
 	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("expected panic for invalid path, but did not panic")
+		if r := recover(); r != nil {
+			t.Fatalf("createCTIndexFile panicked: %v", r)
 		}
 	}()
 
-	_ = m.createCTIndexFile(path)
+	if err := m.createCTIndexFile(path); err == nil {
+		t.Fatal("expected an error for an invalid path")
+	}
 }
 
 func TestLoadCTIndex_DoesNotDeadlockWhenFileMissing(t *testing.T) {
@@ -163,6 +166,7 @@ func TestLoadCTIndex_LoadsEmptyJSONFile(t *testing.T) {
 	}
 }
 
+// an empty file starts with no saved indexes (was: panic, a crash loop under restart: unless-stopped).
 func TestLoadCTIndex_LoadsEmptyFile(t *testing.T) {
 	m := &LogMetrics{metrics: make(CTMetrics), index: make(CTCertIndex)}
 	path := filepath.Join(t.TempDir(), "ct_index.json")
@@ -172,12 +176,16 @@ func TestLoadCTIndex_LoadsEmptyFile(t *testing.T) {
 	}
 
 	defer func() {
-		if r := recover(); r == nil {
-			t.Errorf("expected panic, got none")
+		if r := recover(); r != nil {
+			t.Fatalf("LoadCTIndex panicked: %v", r)
 		}
 	}()
 
 	m.LoadCTIndex(path)
+
+	if len(m.index) != 0 {
+		t.Fatalf("expected no saved indexes, got %v", m.index)
+	}
 }
 
 func TestLoadCTIndex_OverwritesPreexistingIndex(t *testing.T) {
@@ -207,7 +215,8 @@ func TestLoadCTIndex_OverwritesPreexistingIndex(t *testing.T) {
 	}
 }
 
-func TestLoadCTIndex_PanicsOnInvalidJSON(t *testing.T) {
+// invalid JSON starts with no saved indexes (was: panic).
+func TestLoadCTIndex_InvalidJSONStartsEmpty(t *testing.T) {
 	m := &LogMetrics{metrics: make(CTMetrics), index: make(CTCertIndex)}
 	path := filepath.Join(t.TempDir(), "ct_index.json")
 
@@ -216,23 +225,32 @@ func TestLoadCTIndex_PanicsOnInvalidJSON(t *testing.T) {
 	}
 
 	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("expected panic for invalid JSON, but did not panic")
+		if r := recover(); r != nil {
+			t.Fatalf("LoadCTIndex panicked: %v", r)
 		}
 	}()
 
 	m.LoadCTIndex(path)
+
+	if len(m.index) != 0 {
+		t.Fatalf("expected no saved indexes, got %v", m.index)
+	}
 }
 
-func TestLoadCTIndex_PanicsWhenDirectoryMissing(t *testing.T) {
+// a missing directory starts with no saved indexes (was: panic).
+func TestLoadCTIndex_DirectoryMissingStartsEmpty(t *testing.T) {
 	m := &LogMetrics{metrics: make(CTMetrics), index: make(CTCertIndex)}
 	path := filepath.Join(t.TempDir(), "nonexistent", "ct_index.json")
 
 	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("expected panic when index file directory is missing, but did not panic")
+		if r := recover(); r != nil {
+			t.Fatalf("LoadCTIndex panicked: %v", r)
 		}
 	}()
 
 	m.LoadCTIndex(path)
+
+	if len(m.index) != 0 {
+		t.Fatalf("expected no saved indexes, got %v", m.index)
+	}
 }
